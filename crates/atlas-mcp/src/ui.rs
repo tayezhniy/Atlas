@@ -4,7 +4,7 @@
 //! и в журнал вызовов не пишутся. Защита секретов действует та же.
 
 use crate::budget::estimate_tokens;
-use crate::tools::{normalize_rel, read_project_lines, ToolRegistry};
+use crate::tools::{normalize_rel, ToolRegistry};
 use anyhow::{anyhow, bail, Result};
 use atlas_core::secrets::{mask_lines, mask_text};
 use atlas_store::schema::{Edge, EdgeKind, Node, NodeKind};
@@ -183,7 +183,7 @@ impl ToolRegistry {
         let node = self.ui_node(str_arg(args, "target")?)?;
         let mode = args.get("mode").and_then(Value::as_str).unwrap_or("full");
         // Чтение с диска проверяет закрытые пути для любого режима
-        let file = read_project_lines(&self.store, project_root, &node.path)?;
+        let file = self.read_project_lines(project_root, &node.path)?;
         let total = file.len();
         let (start, end) = match (node.kind == NodeKind::File, node.line_start, node.line_end) {
             (false, Some(s), Some(e)) => (s.max(1) as usize, (e.max(s) as usize).min(total)),

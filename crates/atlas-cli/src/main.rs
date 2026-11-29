@@ -358,8 +358,16 @@ fn cmd_watch(root: &Path) -> Result<()> {
         ProjectIndexer::new(&mut store, &root_str).index_project()?;
     }
 
-    // Единый фильтр .gitignore / .atlasignore для наблюдателя
-    let path_filter = atlas_core::PathFilter::new(root)?;
+    // Единый фильтр .gitignore / .atlasignore + custom_exclusions для наблюдателя
+    let custom_exclusions = store
+        .get_setting("customExclusions")?
+        .map(|v| serde_json::from_str::<Vec<String>>(&v).unwrap_or_default())
+        .unwrap_or_default();
+    let path_filter = if custom_exclusions.is_empty() {
+        atlas_core::PathFilter::new(root)?
+    } else {
+        atlas_core::PathFilter::new_with_exclusions(root, custom_exclusions)?
+    };
 
     let mut watcher = FileWatcher::new()?;
     watcher.watch(root)?;

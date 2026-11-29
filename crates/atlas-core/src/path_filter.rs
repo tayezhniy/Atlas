@@ -7,6 +7,7 @@
 //! поэтому правила совпадают с обходом.
 
 use anyhow::Result;
+use glob::Pattern;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::path::Path;
 
@@ -15,6 +16,7 @@ use std::path::Path;
 pub struct PathFilter {
     gitignore: Option<Gitignore>,
     atlasignore: Option<Gitignore>,
+    custom_exclusions: Vec<Pattern>,
 }
 
 impl PathFilter {
@@ -26,6 +28,24 @@ impl PathFilter {
         Ok(Self {
             gitignore,
             atlasignore,
+            custom_exclusions: Vec::new(),
+        })
+    }
+
+    /// Строит фильтр с пользовательскими исключениями (glob-паттерны из настроек).
+    pub fn new_with_exclusions(root: &Path, exclusions: Vec<String>) -> Result<Self> {
+        let gitignore = Self::build_ignore(root, ".gitignore")?;
+        let atlasignore = Self::build_ignore(root, ".atlasignore")?;
+        let mut custom_exclusions = Vec::new();
+        for excl in exclusions {
+            if let Ok(p) = Pattern::new(&excl) {
+                custom_exclusions.push(p);
+            }
+        }
+        Ok(Self {
+            gitignore,
+            atlasignore,
+            custom_exclusions,
         })
     }
 
@@ -59,6 +79,12 @@ impl PathFilter {
                 if gi.matched(ancestor, is_dir).is_ignore() {
                     return true;
                 }
+            }
+        }
+        // Пользовательские glob-исключения (из настроек)
+        for pat in &self.custom_exclusions {
+            if pat.matches(rel_path) {
+                return true;
             }
         }
         false
@@ -132,5 +158,26 @@ mod tests {
         let dir = tempdir().unwrap();
         let f = PathFilter::new(dir.path()).unwrap();
         assert!(!f.is_ignored("anything.rs"));
+    }
+
+    #[test]
+    fn custom_exclusions_work() {
+        let dir = tempdir().unwrap();
+        let f = PathFilter::new_with_exclusions(dir.path(), vec!["*.secret".to_string(), "**/private/**".to_string()]).unwrap();
+        assert!(f.is_ignored("file.secret"));
+        assert!(f.is_ignored("dir/file.secret"));
+        assert!(f.is_ignored("private/anything"));
+        assert!(f.is_ignored("deep/private/nested"));
+        assert!(!f.is_ignored("public/file.rs"));
+    }
+
+    #[test]
+    fn custom_exclusions_combined_with_atlasignore() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(".atlasignore"), "ignored/\n").unwrap();
+        let f = PathFilter::new_with_exclusions(dir.path(), vec!["*.tmp".to_string()]).unwrap();
+        assert!(f.is_ignored("ignored/file"));      // from .atlasignore
+        assert!(f.is_ignored("data.tmp"));          // from custom exclusions
+        assert!(!f.is_ignored("normal.rs"));
     }
 }

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
 // Инструменты MCP (раздел 8.2 ТЗ): overview, search, outline, read, neighbors, context_for, status
@@ -20,11 +21,17 @@ const PROJECT_DATA_NOTE: &str = "[содержимое файлов проект
 
 /// Стандартные библиотеки, которые не показываем в импортах (Optimization 1: Import Compression).
 /// Показываем только нестандартные/пользовательские импорты.
+/// По языкам для точности; используем HashSet для O(1) lookup.
 const STDLIB_IMPORTS: &[&str] = &[
-    // Rust
+    // Rust stdlib
     "std", "core", "alloc", "collections", "sync", "hash", "fmt", "io", "path", "fs", "net",
     "thread", "time", "ffi", "os", "process", "env", "mem", "ptr", "slice", "str", "borrow",
     "cell", "refcell", "rc", "arc", "boxed", "vec", "string", "option", "result", "iter",
+    // Rust popular crates (de facto stdlib)
+    "serde", "serde_json", "serde_derive", "tokio", "async_std", "futures", "anyhow", "thiserror",
+    "eyre", "tracing", "tracing_subscriber", "clap", "structopt", "config", "toml", "yaml",
+    "reqwest", "hyper", "tonic", "prost", "bytes", "uuid", "chrono", "time", "rand", "parking_lot",
+    "crossbeam", "dashmap", "once_cell", "lazy_static", "indexmap", "btreemap", "hashbrown",
     // JS/TS (Node.js built-ins)
     "fs", "path", "os", "crypto", "http", "https", "url", "util", "events", "stream", "buffer",
     "child_process", "cluster", "dgram", "dns", "net", "readline", "repl", "tls", "tty",
@@ -48,8 +55,9 @@ const STDLIB_IMPORTS: &[&str] = &[
     "framer-motion", "react-spring", "@motionone/react",
     // Testing
     "vitest", "jest", "@testing-library/react", "@testing-library/jest-dom", "msw",
-    // TypeScript
-    "typescript", "tslib",
+    // TypeScript / types
+    "typescript", "tslib", "@types/node", "@types/react", "@types/lodash", "@types/jest",
+    "lodash", "date-fns", "dayjs", "moment", "ramda", "rxjs",
     // Python stdlib
     "os", "sys", "json", "re", "math", "random", "datetime", "time", "collections",
     "itertools", "functools", "pathlib", "typing", "dataclasses", "enum", "abc",
@@ -66,20 +74,30 @@ const STDLIB_IMPORTS: &[&str] = &[
 ];
 
 /// Проверяет, является ли импорт стандартным (для фильтрации).
+/// Использует HashSet для O(1) lookup точных совпадений.
 fn is_stdlib_import(import: &str) -> bool {
+    use std::collections::HashSet;
+    static STDLIB_SET: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+    let stdlib_set = STDLIB_SET.get_or_init(|| STDLIB_IMPORTS.iter().copied().collect());
+
     let import_lower = import.to_lowercase();
-    // Точные совпадения
-    if STDLIB_IMPORTS.contains(&import_lower.as_str()) {
+    // Точные совпадения через HashSet
+    if stdlib_set.contains(import_lower.as_str()) {
         return true;
     }
     // Префиксы популярных экосистем
     for prefix in &[
         "std::", "core::", "alloc::", "collections::", "sync::", "tokio::", "async_std::",
+        "serde::", "anyhow::", "thiserror::", "eyre::", "tracing::", "clap::", "reqwest::",
+        "hyper::", "tonic::", "prost::", "bytes::", "uuid::", "chrono::", "rand::",
+        "parking_lot::", "crossbeam::", "dashmap::", "once_cell::", "lazy_static::",
+        "indexmap::", "hashbrown::",
         "react/", "react-native/", "react-dom/", "@react-", "expo/", "@expo/",
         "react-native-", "@react-navigation/", "@tanstack/", "@emotion/", "styled-components",
         "react-hook-form", "framer-motion", "react-spring",
         "numpy.", "pandas.", "requests.", "flask.", "django.", "fastapi.", "pydantic.",
         "sqlalchemy.", "httpx.", "aiohttp.", "uvicorn.", "gunicorn.",
+        "lodash/", "date-fns/", "dayjs/", "moment/", "ramda/", "rxjs/",
     ] {
         if import_lower.starts_with(prefix) {
             return true;
@@ -111,7 +129,8 @@ fn rank_neighbors(nodes: &mut [Node]) {
             _ => 0,
         };
         // Сначала по рангу (убывание), потом по штрафу
-        b.rank.partial_cmp(&a.rank).unwrap_or(std::cmp::Ordering::Equal)
+        // total_cmp доступен с Rust 1.62+, корректен для f64 (NaN считаются меньше)
+        b.rank.total_cmp(&a.rank)
             .then_with(|| a_penalty.cmp(&b_penalty))
     });
 }
@@ -136,10 +155,16 @@ fn is_public_symbol(node: &Node, _parent_path: &str) -> bool {
         }
         return false;
     }
-    // JS/TS: exported (export const/function/class) или нет _ prefix
+    // JS/TS: exported (export const/function/class/default) или нет _ prefix
     if matches!(node.lang.as_deref(), Some("javascript") | Some("typescript")) {
         if let Some(sig) = node.signature.as_deref() {
             if sig.contains("export ") {
+                return true;
+            }
+        }
+        // export default отдельно (не содержит "export " с пробелом в некоторых форматах)
+        if let Some(sig) = node.signature.as_deref() {
+            if sig.contains("export default") {
                 return true;
             }
         }
@@ -324,13 +349,18 @@ pub struct ToolResult {
 /// Реестр инструментов: читает индекс и файлы проекта, ничего не меняет (раздел 8.5 ТЗ).
 pub struct ToolRegistry {
     pub(crate) store: Arc<Store>,
+    /// Кэш PathFilter на проект (создаётся лениво при первом чтении).
+    path_filter: OnceLock<atlas_core::PathFilter>,
 }
 
 type Body = (String, Vec<String>);
 
 impl ToolRegistry {
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store }
+        Self {
+            store,
+            path_filter: OnceLock::new(),
+        }
     }
 
     pub fn list_tools(&self) -> Vec<Tool> {
@@ -677,7 +707,7 @@ impl ToolRegistry {
             end = e.max(start);
         }
 
-        let file_lines = read_project_lines(&self.store, &ctx.project_root, &path)?;
+        let file_lines = self.read_project_lines(&ctx.project_root, &path)?;
         let total = file_lines.len();
         if start > total {
             bail!("в файле {path} всего {total} строк, а start_line = {start}");
@@ -705,6 +735,52 @@ impl ToolRegistry {
             ""
         };
         Ok((with_omitted(text, shown, lines.len(), hint), ids))
+    }
+
+    /// Читает файл проекта построчно. Путь обязан остаться внутри корня проекта (раздел 10.1 ТЗ).
+    /// Закрытые пути (секреты, .env, ключи, .git, .atlas) не отдаются, а значения,
+    /// похожие на токены/ключи, маскируются (раздел 10.1, п.5 ТЗ).
+    /// .atlasignore также учитывается (даже без наблюдателя).
+    pub(crate) fn read_project_lines(&self, root: &str, rel_path: &str) -> Result<Vec<String>> {
+        if self.store.is_user_closed(rel_path) {
+            bail!("путь «{rel_path}» закрыт настройками проекта (closedPaths)");
+        }
+        if is_closed_path(rel_path) {
+            bail!("путь «{rel_path}» закрыт для чтения через MCP (секрет или служебный каталог)");
+        }
+        // .gitignore / .atlasignore — единый фильтр (тот же матчер, что у обхода)
+        let filter = self.path_filter.get_or_init(|| {
+            atlas_core::PathFilter::new(Path::new(root)).expect("PathFilter init failed")
+        });
+        if filter.is_ignored(rel_path) {
+            bail!("путь «{rel_path}» закрыт .gitignore/.atlasignore");
+        }
+        let root =
+            std::fs::canonicalize(root).map_err(|e| anyhow!("корень проекта недоступен: {e}"))?;
+        let full: PathBuf = root.join(rel_path);
+        let canonical = std::fs::canonicalize(&full)
+            .map_err(|_| anyhow!("файл «{rel_path}» не найден на диске"))?;
+        if !canonical.starts_with(&root) {
+            bail!("путь «{rel_path}» вне проекта");
+        }
+        // Ссылка внутри проекта может вести на закрытый файл
+        let target_path: String = canonical.strip_prefix(&root)?.to_string_lossy().to_string();
+        if self.store.is_user_closed(&target_path) {
+            bail!("путь «{rel_path}» закрыт настройками проекта (closedPaths, ссылка)");
+        }
+        if is_closed_path(&target_path) {
+            bail!("путь «{rel_path}» закрыт для чтения через MCP (ссылка на секрет)");
+        }
+        // .gitignore / .atlasignore — проверка для целевого пути (через ссылку)
+        let filter = self.path_filter.get_or_init(|| {
+            atlas_core::PathFilter::new(root.as_path()).expect("PathFilter init failed")
+        });
+        if filter.is_ignored(&target_path) {
+            bail!("путь «{rel_path}» закрыт .gitignore/.atlasignore (через ссылку)");
+        }
+        let content = std::fs::read_to_string(&canonical)
+            .map_err(|e| anyhow!("не удалось прочитать «{rel_path}»: {e}"))?;
+        Ok(mask_lines(content.lines(), is_config_path(&target_path)))
     }
 
     // --- neighbors: окружение символа или файла (L4) ---
@@ -879,7 +955,7 @@ impl ToolRegistry {
         // Тело символа
         if include_body {
             // закрытый файл не должен ронять весь ответ: связи и тесты уже собраны
-            match read_project_lines(&self.store, &ctx.project_root, &node.path) {
+            match self.read_project_lines(&ctx.project_root, &node.path) {
                 Ok(file_lines) => {
                     let start = node.line_start.unwrap_or(1).max(1) as usize;
                     let end = (node.line_end.unwrap_or(start as i32).max(start as i32) as usize)
@@ -1082,47 +1158,6 @@ pub(crate) fn normalize_rel(path: &str) -> String {
     parts.join("/")
 }
 
-/// Читает файл проекта построчно. Путь обязан остаться внутри корня проекта (раздел 10.1 ТЗ).
-/// Закрытые пути (секреты, .env, ключи, .git, .atlas) не отдаются, а значения,
-/// похожие на токены/ключи, маскируются (раздел 10.1, п.5 ТЗ).
-/// .atlasignore также учитывается (даже без наблюдателя).
-pub(crate) fn read_project_lines(store: &Store, root: &str, rel_path: &str) -> Result<Vec<String>> {
-    if store.is_user_closed(rel_path) {
-        bail!("путь «{rel_path}» закрыт настройками проекта (closedPaths)");
-    }
-    if is_closed_path(rel_path) {
-        bail!("путь «{rel_path}» закрыт для чтения через MCP (секрет или служебный каталог)");
-    }
-    // .gitignore / .atlasignore — единый фильтр (тот же матчер, что у обхода)
-    let filter = atlas_core::PathFilter::new(Path::new(root))?;
-    if filter.is_ignored(rel_path) {
-        bail!("путь «{rel_path}» закрыт .gitignore/.atlasignore");
-    }
-    let root =
-        std::fs::canonicalize(root).map_err(|e| anyhow!("корень проекта недоступен: {e}"))?;
-    let full: PathBuf = root.join(rel_path);
-    let canonical = std::fs::canonicalize(&full)
-        .map_err(|_| anyhow!("файл «{rel_path}» не найден на диске"))?;
-    if !canonical.starts_with(&root) {
-        bail!("путь «{rel_path}» вне проекта");
-    }
-    // Ссылка внутри проекта может вести на закрытый файл
-    let target_path: String = canonical.strip_prefix(&root)?.to_string_lossy().to_string();
-    if store.is_user_closed(&target_path) {
-        bail!("путь «{rel_path}» закрыт настройками проекта (closedPaths, ссылка)");
-    }
-    if is_closed_path(&target_path) {
-        bail!("путь «{rel_path}» закрыт для чтения через MCP (ссылка на секрет)");
-    }
-    // .gitignore / .atlasignore — проверка для целевого пути (через ссылку)
-    if filter.is_ignored(&target_path) {
-        bail!("путь «{rel_path}» закрыт .gitignore/.atlasignore (через ссылку)");
-    }
-    let content = std::fs::read_to_string(&canonical)
-        .map_err(|e| anyhow!("не удалось прочитать «{rel_path}»: {e}"))?;
-    Ok(mask_lines(content.lines(), is_config_path(&target_path)))
-}
-
 /// Находит методы в impl блоках для указанного Rust типа.
 /// Поддерживает: `impl Type`, `impl<T> Type<T>`, `impl Trait for Type`.
 /// Сопоставляет методы по имени И по попаданию строк метода в диапазон impl-блока.
@@ -1143,11 +1178,11 @@ fn find_rust_impl_methods(
     //   impl<T> Type<T> { ... }
     //   impl Trait for Type { ... }
     //   impl<T> Trait for Type<T> { ... }
+    // Поддерживает вложенные угловые скобки в bounds: `impl<T: Fn() -> Vec<u8>> Type<T>`
     let escaped = regex::escape(type_name);
-    // impl-блоки: impl Type, impl<T> Type<T>, impl Trait for Type, impl<T> Trait for Type<T>
-    // Используем [\w]+ (без пробелов) для имени типа в "Trait for Type"
+    // Используем нежадный поиск до '{' для generics, чтобы захватить вложенные '>'
     let impl_pattern = format!(
-        r"impl\s*(?:<[^>]*>\s*)?(?:[\w]+\s+for\s+)?{}(?:\s*<[^>]*>)?\s*\{{",
+        r"impl\s*(?:<.*?>\s*)?(?:[\w]+\s+for\s+)?{}(?:\s*<.*?>)?\s*\{{",
         escaped
     );
     let impl_regex = regex::Regex::new(&impl_pattern).ok();
@@ -1180,7 +1215,11 @@ fn find_rust_impl_methods(
             let impl_end_line = content[..impl_end].lines().count();
             
             let impl_block = &content[brace_start + 1..impl_end - 1];
-            let method_regex = regex::Regex::new(r"(?m)^\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)\s*\(").unwrap();
+            // Regex for method definitions: pub fn, async fn, pub async fn
+            static METHOD_REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let method_regex = METHOD_REGEX.get_or_init(|| {
+                regex::Regex::new(r"(?m)^\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)\s*\(").unwrap()
+            });
             for cap in method_regex.captures_iter(impl_block) {
                 let method_name = &cap[1];
                 // Сопоставляем по имени И по попаданию в диапазон строк impl-блока
@@ -1195,10 +1234,8 @@ fn find_rust_impl_methods(
                     let is_pub = method_node.signature.as_deref()
                         .map(|s| s.contains("pub "))
                         .unwrap_or(false);
-                    if is_trait_impl || is_pub {
-                        if !methods.iter().any(|m: &Node| m.id == method_node.id) {
-                            methods.push(method_node.clone());
-                        }
+                    if (is_trait_impl || is_pub) && !methods.iter().any(|m: &Node| m.id == method_node.id) {
+                        methods.push(method_node.clone());
                     }
                 }
             }

@@ -6,9 +6,20 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+/// Тип для карты хранилищ проектов.
+type StoreMap = HashMap<String, ProjectEntry>;
+/// Тип для возвращаемого значения get_or_create_store_and_registry.
+type StoreRegistryBudgetsSession = (Arc<Store>, Arc<ToolRegistry>, HashMap<String, usize>, String);
 
 /// Версия протокола, которую сервер называет, если клиент свою не прислал.
 const DEFAULT_PROTOCOL: &str = "2024-11-05";
+
+/// Максимальное количество проектов в кэше (LRU eviction).
+const MAX_PROJECTS_IN_CACHE: usize = 10;
+/// TTL для неиспользуемых проектов (минуты).
+const PROJECT_TTL_MINUTES: u64 = 30;
 
 /// Конфигурация MCP-сервера (раздел 8.1 ТЗ).
 #[derive(Debug, Clone)]
@@ -38,14 +49,23 @@ impl Default for McpConfig {
     }
 }
 
-/// MCP-сервер Atlas (раздел 8 ТЗ): JSON-RPC 2.0, по одному сообщению в строке.
+/// Запись проекта в кэше с метаданными для LRU/TTL.
+struct ProjectEntry {
+    store: Arc<Store>,
+    registry: Arc<ToolRegistry>,
+    tool_budgets: HashMap<String, usize>,
+    session_id: String,
+    last_accessed: Instant,
+}
+
+/// MCP-сервер Atlas (раздел 8 ТZ): JSON-RPC 2.0, по одному сообщению в строке.
 /// Поддерживает динамическое переключение проектов через аргумент `project_path` в вызовах инструментов.
+/// Использует LRU + TTL для очистки неиспользуемых проектов (memory leak prevention).
 pub struct McpServer {
     config: McpConfig,
-    /// Карта: project_root -> (Store, ToolRegistry, tool_budgets). Arc<RwLock> для совместного доступа.
-    stores: Arc<RwLock<HashMap<String, (Arc<Store>, Arc<ToolRegistry>, HashMap<String, usize>)>>>,
+    /// Карта: project_root -> ProjectEntry. Arc<RwLock> для совместного доступа.
+    stores: Arc<RwLock<StoreMap>>,
     default_project_root: String,
-    session_id: String,
 }
 
 impl McpServer {
@@ -64,15 +84,27 @@ impl McpServer {
         }
 
         let mut stores = HashMap::new();
+        #[allow(clippy::arc_with_non_send_sync)]
         let store_arc = Arc::new(store);
+        #[allow(clippy::arc_with_non_send_sync)]
         let registry = Arc::new(ToolRegistry::new(store_arc.clone()));
-        stores.insert(project_root.clone(), (store_arc, registry, tool_budgets));
+        let session_id = uuid::Uuid::new_v4().to_string();
+        stores.insert(
+            project_root.clone(),
+            ProjectEntry {
+                store: store_arc,
+                registry,
+                tool_budgets,
+                session_id,
+                last_accessed: Instant::now(),
+            },
+        );
 
         Self {
             config,
+            #[allow(clippy::arc_with_non_send_sync)]
             stores: Arc::new(RwLock::new(stores)),
             default_project_root: project_root,
-            session_id: uuid::Uuid::new_v4().to_string(),
         }
     }
 
@@ -104,25 +136,43 @@ impl McpServer {
     }
 
     /// Получает или создаёт Store и Registry для указанного проекта
+    /// Обновляет last_accessed и делает LRU/TTL очистку старых записей.
     fn get_or_create_store_and_registry(
         &self,
         project_root: &str,
-    ) -> Result<(Arc<Store>, Arc<ToolRegistry>, HashMap<String, usize>)> {
+    ) -> Result<StoreRegistryBudgetsSession> {
+        let now = Instant::now();
+        
         // Сначала пробуем получить с read lock
         {
-            let stores = self.stores.read().unwrap();
-            if let Some((store, registry, budgets)) = stores.get(project_root) {
-                return Ok((store.clone(), registry.clone(), budgets.clone()));
+            let mut stores = self.stores.write().unwrap();
+            if let Some(entry) = stores.get_mut(project_root) {
+                entry.last_accessed = now;
+                return Ok((
+                    entry.store.clone(),
+                    entry.registry.clone(),
+                    entry.tool_budgets.clone(),
+                    entry.session_id.clone(),
+                ));
             }
         }
 
-        // Нужен write lock для создания нового
+        // Нужен write lock для создания нового (уже получили выше)
         let mut stores = self.stores.write().unwrap();
 
         // Double-check после получения write lock
-        if let Some((store, registry, budgets)) = stores.get(project_root) {
-            return Ok((store.clone(), registry.clone(), budgets.clone()));
+        if let Some(entry) = stores.get_mut(project_root) {
+            entry.last_accessed = now;
+            return Ok((
+                entry.store.clone(),
+                entry.registry.clone(),
+                entry.tool_budgets.clone(),
+                entry.session_id.clone(),
+            ));
         }
+
+        // LRU/TTL cleanup перед добавлением нового
+        self.cleanup_stores(&mut stores, now);
 
         // Открываем новый store для проекта
         let root_path = Path::new(project_root);
@@ -135,8 +185,11 @@ impl McpServer {
             bail!("Индекс не найден для проекта: {}. Сначала выполните `atlas index {}`", project_root, project_root);
         }
 
+        #[allow(clippy::arc_with_non_send_sync)]
         let store = Arc::new(Store::open(&db_path)?);
+        #[allow(clippy::arc_with_non_send_sync)]
         let registry = Arc::new(ToolRegistry::new(store.clone()));
+        let session_id = uuid::Uuid::new_v4().to_string();
 
         // Загружаем настройки проекта
         let mut tool_budgets = self.config.tool_budgets.clone();
@@ -150,8 +203,38 @@ impl McpServer {
             }
         }
 
-        stores.insert(project_root.to_string(), (store.clone(), registry.clone(), tool_budgets.clone()));
-        Ok((store, registry, tool_budgets))
+        stores.insert(
+            project_root.to_string(),
+            ProjectEntry {
+                store: store.clone(),
+                registry: registry.clone(),
+                tool_budgets: tool_budgets.clone(),
+                session_id: session_id.clone(),
+                last_accessed: now,
+            },
+        );
+        Ok((store, registry, tool_budgets, session_id))
+    }
+
+    /// Очищает старые записи: TTL + LRU (оставляет MAX_PROJECTS_IN_CACHE)
+    fn cleanup_stores(&self, stores: &mut HashMap<String, ProjectEntry>, now: Instant) {
+        let ttl = Duration::from_secs(PROJECT_TTL_MINUTES * 60);
+        
+        // Удаляем просроченные по TTL
+        stores.retain(|_, entry| now.duration_since(entry.last_accessed) < ttl);
+        
+        // LRU: если превышен лимит, удаляем самые старые
+        if stores.len() > MAX_PROJECTS_IN_CACHE {
+            let mut entries: Vec<(String, Instant)> = stores
+                .iter()
+                .map(|(k, v)| (k.clone(), v.last_accessed))
+                .collect();
+            entries.sort_by_key(|(_, t)| *t);
+            let to_remove = stores.len() - MAX_PROJECTS_IN_CACHE;
+            for (key, _) in entries.into_iter().take(to_remove) {
+                stores.remove(&key);
+            }
+        }
     }
 
     /// Обрабатывает одно входящее сообщение. Для уведомлений ответа нет.
@@ -191,7 +274,7 @@ impl McpServer {
             "ping" => ok_reply(id, json!({})),
             "tools/list" => {
                 // tools/list не зависит от проекта, используем store проекта по умолчанию
-                let (_, registry, _) = match self.get_or_create_store_and_registry(&self.default_project_root) {
+                let (_, registry, _, _) = match self.get_or_create_store_and_registry(&self.default_project_root) {
                     Ok(v) => v,
                     Err(e) => return Some(error_reply(id, -32000, &e.to_string()).to_string()),
                 };
@@ -218,7 +301,7 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .unwrap_or(&self.default_project_root);
                 match self.get_or_create_store_and_registry(project_root) {
-                    Ok((_, registry, _)) => {
+                    Ok((_, registry, _, _)) => {
                         match registry.ui(project_root, method, &args) {
                             Ok(result) => ok_reply(id, result),
                             Err(e) => error_reply(id, -32000, &e.to_string()),
@@ -247,7 +330,7 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or(&self.default_project_root);
 
-        let (_, registry, tool_budgets) = match self.get_or_create_store_and_registry(project_root) {
+        let (_, registry, tool_budgets, session_id) = match self.get_or_create_store_and_registry(project_root) {
             Ok(v) => v,
             Err(e) => {
                 return ok_reply(
@@ -258,7 +341,7 @@ impl McpServer {
         };
 
         let ctx = ToolContext::new(
-            self.session_id.clone(),
+            session_id,
             tool.clone(),
             self.config.budget_default,
             project_root.to_string(),

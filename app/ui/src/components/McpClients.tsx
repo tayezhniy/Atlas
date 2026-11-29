@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { Check, ChevronDown, Copy, ExternalLink, Plug, Terminal } from 'lucide-react'
 
 type ClientId = 'goose' | 'opencode' | 'claude-desktop' | 'cursor' | 'continue' | 'custom'
@@ -109,9 +109,18 @@ const CLIENTS: ClientConfig[] = [
 export default function McpClients({ projectPath, binaryPath }: { projectPath: string; binaryPath: string }) {
   const [selected, setSelected] = useState<ClientId>('goose')
   const [copied, setCopied] = useState(false)
+  const [isLoading, setIsLoading] = useState(!binaryPath)
 
+  // Убираем спиннер когда binaryPath загрузился
+  useEffect(() => {
+    if (binaryPath) {
+      setIsLoading(false)
+    }
+  }, [binaryPath])
+
+  const effectiveBinary = binaryPath || 'atlas-cli'
   const client = CLIENTS.find((c) => c.id === selected)!
-  const config = client.buildConfig(binaryPath || 'atlas-cli', projectPath)
+  const config = client.buildConfig(effectiveBinary, projectPath)
 
   const copy = async () => {
     await navigator.clipboard.writeText(config)
@@ -166,6 +175,16 @@ export default function McpClients({ projectPath, binaryPath }: { projectPath: s
         </div>
         <p className="text-xs text-muted-foreground">{client.description}</p>
       </div>
+
+      {isLoading && (
+        <div className="max-w-2xl bg-muted rounded-lg p-4 flex items-center gap-2 text-xs text-muted-foreground">
+          <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24">
+            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
+          </svg>
+          Загрузка пути к atlas-cli...
+        </div>
+      )}
 
       {/* Конфигурация */}
       <div className="max-w-2xl space-y-2">

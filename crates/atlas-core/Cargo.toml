@@ -16,6 +16,7 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 petgraph = { workspace = true }
 ignore = "0.4"
+glob = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
